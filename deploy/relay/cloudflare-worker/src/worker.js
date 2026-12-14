@@ -1,4 +1,4 @@
-import { rehearsalAction } from "./rehearsal.js";
+import { hostMailboxSigned, rehearsalAction } from "./rehearsal.js";
 /**
  * Tiny Cloudflare Worker: mint short-lived TURN iceServers.
  * TURN_KEY_ID and TURN_KEY_API_TOKEN stay in Worker secrets. They never
@@ -142,9 +142,9 @@ function requireHttps(request) {
   return errorResponse(403, "https");
 }
 
-async function enforceAccess(request, env, deps, nowMs, rowWrites, charge = "all", web = false, rehearsal = null) {
+async function enforceAccess(request, env, deps, nowMs, rowWrites, charge = "all", web = false, rehearsal = null, hostSigned = false) {
   if (typeof deps.enforceAccess === "function") {
-    return deps.enforceAccess(request, nowMs, rowWrites, charge, web);
+    return deps.enforceAccess(request, nowMs, rowWrites, charge, web, hostSigned);
   }
   if (web) {
     if ((typeof env.MAILBOX_QUOTA?.idFromName !== "function" ||
@@ -154,14 +154,14 @@ async function enforceAccess(request, env, deps, nowMs, rowWrites, charge = "all
     }
     // One persistent web counter spans both endpoints. Keep the original
     // mailbox/TURN caps too; a browser request never escapes those budgets.
-    const denied = await enforceScope(request, env, nowMs, rowWrites, charge, "web", rehearsal);
+    const denied = await enforceScope(request, env, nowMs, rowWrites, charge, "web", rehearsal, hostSigned);
     if (denied) return denied;
   }
   return enforceScope(request, env, nowMs, rowWrites, charge,
-    quotaScope(new URL(request.url).pathname));
+    quotaScope(new URL(request.url).pathname), null, hostSigned);
 }
 
-async function enforceScope(request, env, nowMs, rowWrites, charge, scope, rehearsal = null) {
+async function enforceScope(request, env, nowMs, rowWrites, charge, scope, rehearsal = null, hostSigned = false) {
   const ip = clientIP(request.headers);
   if (env.MAILBOX_QUOTA && typeof env.MAILBOX_QUOTA.idFromName === "function") {
     try {
@@ -175,6 +175,7 @@ async function enforceScope(request, env, nowMs, rowWrites, charge, scope, rehea
             "X-WebJam-Row-Writes": String(rowWrites),
             "X-WebJam-Quota-Scope": scope,
             "X-WebJam-Quota-Charge": charge,
+            ...(hostSigned ? { "X-WebJam-Host-Signed": "1" } : {}),
             ...(rehearsal ? { "X-Rehearsal-Digest": rehearsal.digest,
               "X-Rehearsal-Register": rehearsal.register ? "1" : "0" } : {}),
           },
@@ -194,6 +195,7 @@ async function enforceScope(request, env, nowMs, rowWrites, charge, scope, rehea
     rowWrites,
     limits: quotaLimits(applyQuotaEnv(env), scope),
     charge,
+    hostSigned,
   });
   if (decision.allow) {
     return null;
@@ -232,6 +234,7 @@ async function handleMailbox(request, env, deps, mailbox, nowMs, web) {
   // Only a non-mutating handshake must accept before the daily charge.
   // POST/DELETE that merely carry Upgrade still mutate if they run first.
   const websocket = isWebsocketUpgrade(request) && writes === 0;
+  const hostSigned = await hostMailboxSigned(request, env, nowMs);
   const denied = await enforceAccess(
     request,
     env,
@@ -240,6 +243,8 @@ async function handleMailbox(request, env, deps, mailbox, nowMs, web) {
     websocket ? 0 : writes,
     websocket ? "rate" : "all",
     web,
+    null,
+    hostSigned,
   );
   if (denied) {
     return denied;
@@ -251,6 +256,7 @@ async function handleMailbox(request, env, deps, mailbox, nowMs, web) {
     response = errorResponse(503, "misconfigured");
   } else {
     const headers = new Headers(request.headers);
+    headers.delete("X-WebJam-Host-Signed");
     headers.set("X-WebJam-Now", String(nowMs));
     try {
       const stub = env.MAILBOX.get(env.MAILBOX.idFromName(mailbox.id));
@@ -260,7 +266,7 @@ async function handleMailbox(request, env, deps, mailbox, nowMs, web) {
     }
   }
   if (websocket && mailboxCountsDaily(response.status)) {
-    const charged = await enforceAccess(request, env, deps, nowMs, writes, "daily", web);
+    const charged = await enforceAccess(request, env, deps, nowMs, writes, "daily", web, null, hostSigned);
     if (charged) {
       closeAcceptedSocket(response);
       return charged;
@@ -316,13 +322,15 @@ async function handleAllowedRequest(request, env, deps) {
     return errorResponse(403, "unauthorized");
   }
   web ||= body.client === "web";
-  if (web && !preliminaryWeb) {
-    const webRateDenied = await enforceScope(request, env, nowMs, 0, "rate", "web");
-    if (webRateDenied) return webRateDenied;
-  }
   const rehearsal = web ? await rehearsalAction(request, body, env, nowMs) : null;
   if (registration && !rehearsal?.register) return errorResponse(403, "unauthorized");
-  const denied = await enforceAccess(request, env, deps, nowMs, 0, "daily", web, rehearsal);
+  // Only a verified Ed25519 host proof is host-signed; a bare digest is not.
+  const hostSigned = rehearsal?.register === true;
+  if (web && !preliminaryWeb) {
+    const webRateDenied = await enforceScope(request, env, nowMs, 0, "rate", "web", null, hostSigned);
+    if (webRateDenied) return webRateDenied;
+  }
+  const denied = await enforceAccess(request, env, deps, nowMs, 0, "daily", web, rehearsal, hostSigned);
   if (denied) return denied;
   if (registration && rehearsal.result !== "approved") return errorResponse(409, "unavailable");
 

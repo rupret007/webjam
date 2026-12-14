@@ -115,13 +115,27 @@ def decode_chunk(
     return raw[1], raw[2:]
 
 
+def host_mailbox_signature(sign, method: str, path: str) -> str:
+    """Header value proving the room host made this mailbox request.
+
+    The worker verifies it within 30 s; a bad or stale value only means the
+    request is counted as unsigned, so it is never required for correctness.
+    """
+    at = int(time.time())
+    message = f"webjam-host-mailbox-v1\n{method}\n{path}\n{at}".encode("ascii")
+    return f"{at}.{_b64(sign(message))}"
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
 
 class WebJoinMailbox:
-    def __init__(self, capability: bytes, session: bytes, *, request=None, cancel=None):
+    def __init__(
+        self, capability: bytes, session: bytes, *, request=None, cancel=None, sign=None
+    ):
+        self._sign = sign
         self._capability = capability
         self._session = session
         self._request = request or self._http
@@ -135,11 +149,16 @@ class WebJoinMailbox:
         data = (
             None if body is None else json.dumps(body, separators=(",", ":")).encode()
         )
+        headers = {"Content-Type": "application/json", "User-Agent": "WebJam"}
+        if self._sign is not None:
+            headers["X-WebJam-Host-Signature"] = host_mailbox_signature(
+                self._sign, method, path.split("?", 1)[0]
+            )
         request = Request(
             MAILBOX_ORIGIN + path,
             data=data,
             method=method,
-            headers={"Content-Type": "application/json", "User-Agent": "WebJam"},
+            headers=headers,
         )
         try:
             import certifi
@@ -355,7 +374,8 @@ class WebJoinHost:
             offer_expiry = offer.expires_at_unix
             if type(offer_expiry) is not int or not time.time() < offer_expiry <= expiry:
                 raise WebJoinUnavailable("Web Join signaling failed.")
-            mailbox = self._mailbox_factory(capability, session, cancel=self._stop)
+            extra = {} if self._rehearsal_signer is None else {"sign": self._rehearsal_signer}
+            mailbox = self._mailbox_factory(capability, session, cancel=self._stop, **extra)
             mailbox.publish_offer(offer.signal)
             with self._lock:
                 if self._stop.is_set():

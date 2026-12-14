@@ -24,6 +24,24 @@ export async function rehearsalAction(request, body, env, nowMs) {
   } catch { return null; }
 }
 
+// Optional host mailbox signature: "<unix seconds>.<64-byte Ed25519, base64url>".
+// Anything missing, stale or invalid is simply unsigned; it is never an error.
+export async function hostMailboxSigned(request, env, nowMs) {
+  const publicKey = env.REHEARSAL_HOST_PUBLIC_KEY;
+  const header = request.headers.get("X-WebJam-Host-Signature");
+  if (!header || request.headers.has("Origin")) return false;
+  if (!publicKey || !/^[\w-]{42}[AEIMQUYcgkosw048]$/.test(publicKey)) return false;
+  const match = /^(\d{1,12})\.([\w-]{86})$/.exec(header);
+  if (!match) return false;
+  const at = Number(match[1]);
+  if (!Number.isSafeInteger(at) || Math.abs(nowMs - at * 1000) > 30000) return false;
+  try {
+    const key = await crypto.subtle.importKey("raw", decode(publicKey), "Ed25519", false, ["verify"]);
+    const message = encoder.encode(["webjam-host-mailbox-v1", request.method, new URL(request.url).pathname, at].join("\n"));
+    return await crypto.subtle.verify("Ed25519", key, decode(match[2]), message);
+  } catch { return false; }
+}
+
 // Executed inside the existing web daily quota read/modify/write, without
 // extra storage calls. Retain spent entries until signature replay is impossible.
 export function applyRehearsal(state, request, now) {

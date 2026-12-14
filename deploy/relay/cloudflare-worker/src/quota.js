@@ -272,8 +272,17 @@ export function planQuotaOperations({
   remainingGlobalWrites = Number.POSITIVE_INFINITY,
   remainingPrefixWrites = Number.POSITIVE_INFINITY,
   remainingNetWrites = Number.POSITIVE_INFINITY,
+  hostSigned = false,
 }) {
   const ops = [];
+  if (hostSigned) {
+    // Verified room host: global counters only. No prefix/net rows are written.
+    if (charge !== "rate" && mailboxWrites > 0) {
+      ops.push({ kind: "mailbox", rows: mailboxWrites, shares: "all" });
+    }
+    ops.push({ kind: "kv", rows: 1, shares: "global" });
+    return ops;
+  }
   const rateOnly = charge === "rate";
   if (rateOnly) {
     ops.push({ kind: "kv", rows: 1, shares: "all" });
@@ -311,7 +320,7 @@ export function planQuotaOperations({
   return ops;
 }
 
-export function applyQuota(state, { ip, nowMs, rowWrites = 0, limits, charge = "all", operations }) {
+export function applyQuota(state, { ip, nowMs, rowWrites = 0, limits, charge = "all", operations, hostSigned = false }) {
   if (state == null || typeof state !== "object") {
     return { allow: false, status: 503, code: "unreadable" };
   }
@@ -357,7 +366,7 @@ export function applyQuota(state, { ip, nowMs, rowWrites = 0, limits, charge = "
       }
     }
   }
-  const isNew = !(prefix in state.knownPrefixes);
+  const isNew = !hostSigned && !(prefix in state.knownPrefixes);
   const netKey = `${net}:${window}`;
   if (countRate && isNew) {
     const born = Number(state.newBuckets[netKey]) || 0;
@@ -389,6 +398,8 @@ export function applyQuota(state, { ip, nowMs, rowWrites = 0, limits, charge = "
     netGbS += ESTIMATED_GB_S_PER_REQUEST;
   }
   const rateOnly = countRate && !countDaily;
+  // A verified host skips every per-prefix/net cap, counter and row write.
+  const shared = !hostSigned;
   const ratePrefixDaily = limits.ratePrefixDaily ?? DEFAULT_RATE_PREFIX_DAILY;
   let nextRatePrefixWrites = Number(state.ratePrefixWrites) || 0;
   if (rateOnly && isNew) {
@@ -401,13 +412,15 @@ export function applyQuota(state, { ip, nowMs, rowWrites = 0, limits, charge = "
     (countDaily &&
       (nextRequests > limits.dailyRequests ||
         nextGbS > limits.dailyGbS ||
-        prefixRequests > (limits.prefixDailyRequests ?? DEFAULT_PREFIX_DAILY_REQUESTS) ||
-        prefixGbS > (limits.prefixDailyGbS ?? DEFAULT_PREFIX_DAILY_GB_S) ||
-        netRequests > (limits.netDailyRequests ?? DEFAULT_NET_DAILY_REQUESTS) ||
-        netGbS > (limits.netDailyGbS ?? DEFAULT_NET_DAILY_GB_S))) ||
+        (shared &&
+          (prefixRequests > (limits.prefixDailyRequests ?? DEFAULT_PREFIX_DAILY_REQUESTS) ||
+            prefixGbS > (limits.prefixDailyGbS ?? DEFAULT_PREFIX_DAILY_GB_S) ||
+            netRequests > (limits.netDailyRequests ?? DEFAULT_NET_DAILY_REQUESTS) ||
+            netGbS > (limits.netDailyGbS ?? DEFAULT_NET_DAILY_GB_S))))) ||
     nextWrites > limits.dailyRowWrites ||
-    prefixWrites > (limits.prefixDailyRowWrites ?? DEFAULT_PREFIX_DAILY_ROW_WRITES) ||
-    netWrites > (limits.netDailyRowWrites ?? DEFAULT_NET_DAILY_ROW_WRITES)
+    (shared &&
+      (prefixWrites > (limits.prefixDailyRowWrites ?? DEFAULT_PREFIX_DAILY_ROW_WRITES) ||
+        netWrites > (limits.netDailyRowWrites ?? DEFAULT_NET_DAILY_ROW_WRITES)))
   ) {
     return { allow: false, status: 429, code: "cap" };
   }
@@ -424,7 +437,10 @@ export function applyQuota(state, { ip, nowMs, rowWrites = 0, limits, charge = "
   if (countDaily || charged.shareRows > 0 || charged.globalRows > 0) {
     state.rowWrites = nextWrites;
   }
-  if (countDaily) {
+  if (countDaily && hostSigned) {
+    state.requests = nextRequests;
+    state.gbS = nextGbS;
+  } else if (countDaily) {
     const record = touchKnownPrefix(state.knownPrefixes, prefix, nowMs);
     state.requests = nextRequests;
     state.gbS = nextGbS;
@@ -439,7 +455,7 @@ export function applyQuota(state, { ip, nowMs, rowWrites = 0, limits, charge = "
     share.rowWrites = netWrites;
     share.gbS = netGbS;
     state.netShares[net] = share;
-  } else if (rateOnly) {
+  } else if (rateOnly && !hostSigned) {
     if (isNew) {
       const record = touchKnownPrefix(state.knownPrefixes, prefix, nowMs);
       record.rowWrites = prefixWrites;
@@ -460,8 +476,8 @@ export function applyQuota(state, { ip, nowMs, rowWrites = 0, limits, charge = "
     allow: true,
     status: 200,
     code: "ok",
-    prefixWritten: countDaily || (rateOnly && isNew),
-    netWritten: countDaily,
+    prefixWritten: shared && (countDaily || (rateOnly && isNew)),
+    netWritten: shared && countDaily,
     chargedWrites: charged.globalRows,
   };
 }
@@ -682,6 +698,7 @@ export class MailboxQuota {
         netRow && netRow.rowWrites,
         limits.netDailyRowWrites,
       );
+      const hostSigned = request.headers.get("X-WebJam-Host-Signed") === "1";
       const mailboxWrites = charge === "rate" ? 0 : writes;
       const operations = planQuotaOperations({
         charge,
@@ -692,6 +709,7 @@ export class MailboxQuota {
         remainingGlobalWrites,
         remainingPrefixWrites,
         remainingNetWrites,
+        hostSigned,
       });
       const decision = applyQuota(state, {
         ip,
@@ -700,6 +718,7 @@ export class MailboxQuota {
         limits,
         charge,
         operations,
+        hostSigned,
       });
       let rehearsal = "";
       if (decision.allow) {
