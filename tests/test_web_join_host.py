@@ -664,6 +664,58 @@ def test_mailbox_https_uses_packaged_roots_and_rejects_redirects(monkeypatch):
     assert redirect_type().redirect_request(None, None, 302, "", {}, "https://invalid") is None
 
 
+def _capture_mailbox_requests(monkeypatch):
+    import services.web_join_host as module
+
+    sent = []
+
+    class Response:
+        status = 204
+        def __enter__(self):
+            return self
+        def __exit__(self, *_args):
+            pass
+        def read(self, _limit):
+            return b""
+
+    def opener(*_handlers):
+        def open_(request, **_kwargs):
+            sent.append(request)
+            return Response()
+        return SimpleNamespace(open=open_)
+
+    monkeypatch.setattr(module, "build_opener", opener)
+    return sent
+
+
+def test_mailbox_signature_binds_worker_host_method_and_path(monkeypatch):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    import services.web_join_host as module
+
+    sent = _capture_mailbox_requests(monkeypatch)
+    key = Ed25519PrivateKey.generate()
+    mailbox = WebJoinMailbox(b"k" * 32, b"s" * 32, sign=key.sign)
+    assert mailbox._http("GET", "/mailbox/test/offer?client=web", None) == (204, None)
+    header = sent[0].get_header("X-webjam-host-signature")
+    at, signature = header.split(".", 1)
+    host = module.MAILBOX_ORIGIN.split("://", 1)[1]
+    message = f"webjam-host-mailbox-v2\n{host}\nGET\n/mailbox/test/offer\n{at}".encode()
+    raw = base64.urlsafe_b64decode(signature + "=" * (-len(signature) % 4))
+    key.public_key().verify(raw, message)
+
+
+def test_mailbox_signing_failure_sends_request_unsigned(monkeypatch):
+    sent = _capture_mailbox_requests(monkeypatch)
+
+    def broken_sign(_message):
+        raise RuntimeError("private signer failure")
+
+    mailbox = WebJoinMailbox(b"k" * 32, b"s" * 32, sign=broken_sign)
+    assert mailbox._http("GET", "/mailbox/test/offer?client=web", None) == (204, None)
+    assert len(sent) == 1
+    assert sent[0].get_header("X-webjam-host-signature") is None
+
+
 def test_mailbox_missing_packaged_roots_never_falls_back(monkeypatch):
     import services.web_join_host as module
     calls = []
@@ -684,3 +736,91 @@ def test_process_factory_failure_closes_published_bridge_owner():
         host.allow(22124)
     assert bridge.closed.is_set() and host.state == "closed"
     assert host._bridge is None
+
+
+@pytest.mark.parametrize("duration", [True, 0, 600, 600.5, "3600", 3601])
+def test_room_duration_is_bounded_before_opening_anything(duration):
+    with pytest.raises(ValueError):
+        WebJoinHost(room_session_seconds=duration)
+
+
+@pytest.mark.parametrize("duration", [None, 601, 3600])
+def test_room_session_keeps_short_enrollment(monkeypatch, duration):
+    monkeypatch.setattr("services.web_join_host.time.time", lambda: 1700000000)
+    process = FakeProcess(None)
+    host = WebJoinHost(
+        process_factory=lambda _: process,
+        mailbox_factory=FakeMailbox,
+        bridge_factory=FakeBridge,
+        room_session_seconds=duration,
+    )
+    try:
+        url = host.allow(22124, generation=2)
+        assert url.endswith("&g=2&e=1700000600")
+        assert process.open_args["expires_at_unix"] == 1700000600
+        if duration is None:
+            assert "room_session_expires_at_unix" not in process.open_args
+        else:
+            assert process.open_args["room_session_expires_at_unix"] == 1700000000 + duration
+    finally:
+        host.stop()
+
+
+def test_room_session_deadline_is_local_and_after_enrollment(monkeypatch):
+    now = 1700000000
+    monkeypatch.setattr("services.transport_runtime.time.time", lambda: now)
+    process = TransportProcess("/unused", expected_build="dev")
+    recorded = []
+
+    def request(kind, **kwargs):
+        recorded.append((kind, kwargs))
+        return SimpleNamespace(event_type="web_join_offer", generation=1, expires_at_unix=now + 600)
+
+    monkeypatch.setattr(process, "_request", request)
+    args = dict(session_id=b"s"*32, capability=b"c"*32, bridge_port=22125,
+                bridge_token=b"t"*32, generation=1)
+    for enroll, end in [(0, 3600), (601, 3600), (600, 600), (600, 3601), (600, 599)]:
+        with pytest.raises(ValueError):
+            process.open_web_join(**args, expires_at_unix=now + enroll,
+                                  room_session_expires_at_unix=now + end)
+    assert not recorded
+    offer = process.open_web_join(**args, expires_at_unix=now + 600,
+                                  room_session_expires_at_unix=now + 3600)
+    assert offer.expires_at_unix == now + 600
+    assert recorded[0][0] == "web_join_open"
+    assert recorded[0][1]["room_session_expires_at_unix"] == now + 3600
+
+
+def test_rehearsal_signer_only_receives_a_commitment_and_failure_retires_owners():
+    signed, posts = [], []
+
+    def sign(message):
+        signed.append(message)
+        return b"t" * 64
+
+    def deny(**kwargs):
+        posts.append(kwargs)
+        raise WebJoinUnavailable()
+
+    with pytest.raises(ValueError):
+        WebJoinHost(rehearsal_signer=sign)
+    process = FakeProcess(None)
+    process.open_web_join = deny
+    bridge = FakeBridge(22124)
+    host = WebJoinHost(
+        process_factory=lambda _: process, bridge_factory=lambda _: bridge,
+        mailbox_factory=FakeMailbox, room_session_seconds=2100, rehearsal_signer=sign,
+    )
+    with pytest.raises(WebJoinUnavailable):
+        host.allow(22124)
+    assert len(posts) == len(signed) == 1
+    proof = posts[0]["rehearsal_proof"]
+    assert len(proof) == 72 and proof[8:] == b"t" * 64
+    parts = signed[0].decode().splitlines()
+    assert parts[:3] == [
+        "webjam-rehearsal-v1", "https://webjam-turn-credentials.jeffstory007.workers.dev",
+        str(int.from_bytes(proof[:8], "big")),
+    ]
+    assert len(parts) == 4 and len(parts[-1]) == 64
+    assert not host.invite and process.open_args is None
+    assert bridge.closed.is_set() and not process.running

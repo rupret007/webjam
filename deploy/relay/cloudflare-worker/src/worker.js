@@ -1,3 +1,4 @@
+import { hostMailboxSigned, rehearsalAction } from "./rehearsal.js";
 /**
  * Tiny Cloudflare Worker: mint short-lived TURN iceServers.
  * TURN_KEY_ID and TURN_KEY_API_TOKEN stay in Worker secrets. They never
@@ -27,6 +28,7 @@ import {
 import {
   MailboxQuota,
   applyQuota,
+  rateAllows,
   emptyQuotaState,
   quotaLimits,
   quotaScope,
@@ -141,9 +143,9 @@ function requireHttps(request) {
   return errorResponse(403, "https");
 }
 
-async function enforceAccess(request, env, deps, nowMs, rowWrites, charge = "all", web = false) {
+async function enforceAccess(request, env, deps, nowMs, rowWrites, charge = "all", web = false, rehearsal = null, hostSigned = false) {
   if (typeof deps.enforceAccess === "function") {
-    return deps.enforceAccess(request, nowMs, rowWrites, charge, web);
+    return deps.enforceAccess(request, nowMs, rowWrites, charge, web, hostSigned);
   }
   if (web) {
     if ((typeof env.MAILBOX_QUOTA?.idFromName !== "function" ||
@@ -153,14 +155,46 @@ async function enforceAccess(request, env, deps, nowMs, rowWrites, charge = "all
     }
     // One persistent web counter spans both endpoints. Keep the original
     // mailbox/TURN caps too; a browser request never escapes those budgets.
-    const denied = await enforceScope(request, env, nowMs, rowWrites, charge, "web");
+    const denied = await enforceScope(request, env, nowMs, rowWrites, charge, "web", rehearsal, hostSigned);
     if (denied) return denied;
   }
+  // A registration's exemption follows only a confirmed, unspent seat.
+  const routeSigned = hostSigned && (!rehearsal?.register || rehearsal.result === "approved");
   return enforceScope(request, env, nowMs, rowWrites, charge,
-    quotaScope(new URL(request.url).pathname));
+    quotaScope(new URL(request.url).pathname), null, routeSigned);
 }
 
-async function enforceScope(request, env, nowMs, rowWrites, charge, scope) {
+// Read-only per-minute check, so a flood of forged signatures is refused
+// before any Ed25519 verify. Mirrors the first check of the charged call.
+async function rateGate(request, env, deps, nowMs, web) {
+  if (typeof deps.enforceAccess === "function") return null;
+  const scopes = web ? ["web", "mailbox"] : ["mailbox"];
+  const ip = clientIP(request.headers);
+  for (const scope of scopes) {
+    if (env.MAILBOX_QUOTA && typeof env.MAILBOX_QUOTA.idFromName === "function") {
+      try {
+        const stub = env.MAILBOX_QUOTA.get(env.MAILBOX_QUOTA.idFromName(scope));
+        const response = await stub.fetch(new Request("https://quota/check", {
+          method: "POST",
+          headers: {
+            "CF-Connecting-IP": ip,
+            "X-WebJam-Now": String(nowMs),
+            "X-WebJam-Quota-Scope": scope,
+            "X-WebJam-Quota-Charge": "peek",
+          },
+        }));
+        if (response.status === 429) return response;
+      } catch {
+        return null;
+      }
+    } else if (!rateAllows(quotaStates[scope], { ip, nowMs, limits: quotaLimits(applyQuotaEnv(env), scope) })) {
+      return quotaResponse(429, "rate", nowMs);
+    }
+  }
+  return null;
+}
+
+async function enforceScope(request, env, nowMs, rowWrites, charge, scope, rehearsal = null, hostSigned = false) {
   const ip = clientIP(request.headers);
   if (env.MAILBOX_QUOTA && typeof env.MAILBOX_QUOTA.idFromName === "function") {
     try {
@@ -174,9 +208,15 @@ async function enforceScope(request, env, nowMs, rowWrites, charge, scope) {
             "X-WebJam-Row-Writes": String(rowWrites),
             "X-WebJam-Quota-Scope": scope,
             "X-WebJam-Quota-Charge": charge,
+            ...(hostSigned ? { "X-WebJam-Host-Signed": "1" } : {}),
+            ...(rehearsal ? { "X-Rehearsal-Digest": rehearsal.digest,
+              "X-Rehearsal-Register": rehearsal.register ? "1" : "0" } : {}),
           },
         }),
       );
+      if (rehearsal && response.status === 200) {
+        rehearsal.result = response.headers.get("X-Rehearsal-Result");
+      }
       return response.status === 200 ? null : response;
     } catch {
       return errorResponse(503, "unavailable");
@@ -188,6 +228,8 @@ async function enforceScope(request, env, nowMs, rowWrites, charge, scope) {
     rowWrites,
     limits: quotaLimits(applyQuotaEnv(env), scope),
     charge,
+    // Isolate memory cannot confirm an unspent registration.
+    hostSigned: hostSigned && !rehearsal?.register,
   });
   if (decision.allow) {
     return null;
@@ -226,6 +268,12 @@ async function handleMailbox(request, env, deps, mailbox, nowMs, web) {
   // Only a non-mutating handshake must accept before the daily charge.
   // POST/DELETE that merely carry Upgrade still mutate if they run first.
   const websocket = isWebsocketUpgrade(request) && writes === 0;
+  let hostSigned = false;
+  if (request.headers.has("X-WebJam-Host-Signature")) {
+    const limited = await rateGate(request, env, deps, nowMs, web);
+    if (limited) return limited;
+    hostSigned = await hostMailboxSigned(request, env, nowMs);
+  }
   const denied = await enforceAccess(
     request,
     env,
@@ -234,6 +282,8 @@ async function handleMailbox(request, env, deps, mailbox, nowMs, web) {
     websocket ? 0 : writes,
     websocket ? "rate" : "all",
     web,
+    null,
+    hostSigned,
   );
   if (denied) {
     return denied;
@@ -245,6 +295,7 @@ async function handleMailbox(request, env, deps, mailbox, nowMs, web) {
     response = errorResponse(503, "misconfigured");
   } else {
     const headers = new Headers(request.headers);
+    headers.delete("X-WebJam-Host-Signed");
     headers.set("X-WebJam-Now", String(nowMs));
     try {
       const stub = env.MAILBOX.get(env.MAILBOX.idFromName(mailbox.id));
@@ -254,7 +305,7 @@ async function handleMailbox(request, env, deps, mailbox, nowMs, web) {
     }
   }
   if (websocket && mailboxCountsDaily(response.status)) {
-    const charged = await enforceAccess(request, env, deps, nowMs, writes, "daily", web);
+    const charged = await enforceAccess(request, env, deps, nowMs, writes, "daily", web, null, hostSigned);
     if (charged) {
       closeAcceptedSocket(response);
       return charged;
@@ -302,6 +353,7 @@ async function handleAllowedRequest(request, env, deps) {
   } catch {
     return errorResponse(403, "unauthorized");
   }
+  const registration = body != null && Object.hasOwn(body, "rehearsal_proof");
   if (!validSessionInviteShape(body)) {
     return errorResponse(403, "unauthorized");
   }
@@ -309,12 +361,19 @@ async function handleAllowedRequest(request, env, deps) {
     return errorResponse(403, "unauthorized");
   }
   web ||= body.client === "web";
+  const rehearsal = web ? await rehearsalAction(request, body, env, nowMs) : null;
+  if (registration && !rehearsal?.register) return errorResponse(403, "unauthorized");
+  // Only a verified Ed25519 host proof is host-signed; a bare digest is not.
+  // The quota DO further drops the flag unless the digest is still unspent.
+  const hostSigned = rehearsal?.register === true;
   if (web && !preliminaryWeb) {
-    const webRateDenied = await enforceScope(request, env, nowMs, 0, "rate", "web");
+    const webRateDenied = await enforceScope(request, env, nowMs, 0, "rate", "web",
+      hostSigned ? { digest: rehearsal.digest, register: true } : null, hostSigned);
     if (webRateDenied) return webRateDenied;
   }
-  const denied = await enforceAccess(request, env, deps, nowMs, 0, "daily", web);
+  const denied = await enforceAccess(request, env, deps, nowMs, 0, "daily", web, rehearsal, hostSigned);
   if (denied) return denied;
+  if (registration && rehearsal.result !== "approved") return errorResponse(409, "unavailable");
 
   const desktopKeyId = String(env.TURN_KEY_ID ?? "").trim();
   const webKeyId = String(env.WEB_TURN_KEY_ID ?? "").trim();
@@ -348,7 +407,8 @@ async function handleAllowedRequest(request, env, deps) {
     }
   }
 
-  const ttl = credentialTtlSeconds(env.TURN_CREDENTIAL_TTL_SECONDS, web);
+  const ttl = rehearsal?.result === "approved" ? 2100
+    : credentialTtlSeconds(env.TURN_CREDENTIAL_TTL_SECONDS, web);
   let generated;
   try {
     generated = await generateIceServers(
@@ -370,6 +430,10 @@ async function handleAllowedRequest(request, env, deps) {
   document.ttl = ttl;
   if (web) {
     document.client = "web";
+    // Browser RTCIceServer accepts either representation. Pion requires
+    // an array. Leave the URLs intact for both clients' strict checks.
+    document.iceServers = document.iceServers.map(server =>
+      typeof server?.urls === "string" ? { ...server, urls: [server.urls] } : server);
     // Reviewed exact allocation IPs: https://developers.cloudflare.com/realtime/turn/faq/
     document.allowed_relay_ips = ["141.101.90.1", "162.159.207.1"];
   }

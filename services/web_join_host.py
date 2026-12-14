@@ -7,12 +7,14 @@ in the URL fragment; the mailbox receives only derived IDs and sealed chunks.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import secrets
 import ssl
 import threading
 import time
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 from cryptography.hazmat.primitives import hashes
@@ -30,6 +32,7 @@ MAX_ENVELOPE = 8192
 CHUNK_BYTES = 2998
 MAX_CHUNKS = 3
 INVITE_LIFETIME_SECONDS = 600
+MAX_ROOM_SESSION_SECONDS = 3600
 PREPARE_UNAVAILABLE = (
     "Web Join is unavailable. Use the approved app build, then check the host "
     "audio bridge and relay service."
@@ -53,6 +56,15 @@ def _b64(raw: bytes) -> str:
 
 def _hkdf(key: bytes, salt: bytes, info: bytes) -> bytes:
     return HKDF(algorithm=hashes.SHA256(), length=32, salt=salt, info=info).derive(key)
+
+
+def rehearsal_proof(sign, capability: bytes, session: bytes) -> bytes:
+    """Bind the room host's one-time proof to this seat's TURN token."""
+    token = _b64(_hkdf(capability, session, b"webjam/web-join/1/turn-token"))
+    digest = hashlib.sha256(f"{session.hex()}:{token}".encode("ascii")).hexdigest()
+    at = time.time_ns() // 1_000_000
+    message = f"webjam-rehearsal-v1\n{MAILBOX_ORIGIN}\n{at}\n{digest}".encode("ascii")
+    return at.to_bytes(8, "big") + sign(message)
 
 
 def mailbox_chunk_id(capability: bytes, session: bytes, kind: str, index: int) -> str:
@@ -104,13 +116,28 @@ def decode_chunk(
     return raw[1], raw[2:]
 
 
+def host_mailbox_signature(sign, host: str, method: str, path: str) -> str:
+    """Header value proving the room host made this mailbox request.
+
+    Bound to the worker host, method and path. The worker accepts it from 5 s
+    ahead to 30 s behind its clock; a bad or stale value only means the request
+    is counted as unsigned, so it is never required for correctness.
+    """
+    at = int(time.time())
+    message = f"webjam-host-mailbox-v2\n{host}\n{method}\n{path}\n{at}".encode("ascii")
+    return f"{at}.{_b64(sign(message))}"
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
 
 class WebJoinMailbox:
-    def __init__(self, capability: bytes, session: bytes, *, request=None, cancel=None):
+    def __init__(
+        self, capability: bytes, session: bytes, *, request=None, cancel=None, sign=None
+    ):
+        self._sign = sign
         self._capability = capability
         self._session = session
         self._request = request or self._http
@@ -124,11 +151,21 @@ class WebJoinMailbox:
         data = (
             None if body is None else json.dumps(body, separators=(",", ":")).encode()
         )
+        headers = {"Content-Type": "application/json", "User-Agent": "WebJam"}
+        url = MAILBOX_ORIGIN + path
+        if self._sign is not None:
+            try:
+                target = urlsplit(url)
+                headers["X-WebJam-Host-Signature"] = host_mailbox_signature(
+                    self._sign, target.netloc, method, target.path
+                )
+            except Exception:
+                pass  # Optional: the request simply goes out unsigned.
         request = Request(
-            MAILBOX_ORIGIN + path,
+            url,
             data=data,
             method=method,
-            headers={"Content-Type": "application/json", "User-Agent": "WebJam"},
+            headers=headers,
         )
         try:
             import certifi
@@ -215,8 +252,20 @@ class WebJoinHost:
     """One opt-in per instance. Stop permanently revokes its capability."""
 
     def __init__(
-        self, *, process_factory=None, bridge_factory=None, mailbox_factory=None
+        self, *, process_factory=None, bridge_factory=None, mailbox_factory=None,
+        room_session_seconds: int | None = None, rehearsal_signer=None,
     ):
+        # Only the local room owner can opt in. Neither the invitation nor
+        # the guest may request a longer enrollment or a longer ICE grant.
+        if room_session_seconds is not None and (
+            type(room_session_seconds) is not int
+            or not INVITE_LIFETIME_SECONDS < room_session_seconds <= MAX_ROOM_SESSION_SECONDS
+        ):
+            raise ValueError("Invalid room session duration.")
+        if rehearsal_signer is not None and (not callable(rehearsal_signer) or room_session_seconds != 2100):
+            raise ValueError("A rehearsal signer requires the bounded rehearsal profile.")
+        self._rehearsal_signer = rehearsal_signer
+        self._room_session_seconds = room_session_seconds
         self._process_factory = process_factory or _process_factory
         self._bridge_factory = bridge_factory
         self._mailbox_factory = mailbox_factory or WebJoinMailbox
@@ -273,7 +322,11 @@ class WebJoinHost:
             # Missing/tampered package routing must fail before an audio bridge,
             # transport, capability or upstream credential can be allocated.
             join_page = web_join_page()
-            expiry = int(time.time()) + INVITE_LIFETIME_SECONDS
+            started = int(time.time())
+            expiry = started + INVITE_LIFETIME_SECONDS
+            room_options = {}
+            if self._room_session_seconds is not None:
+                room_options["room_session_expires_at_unix"] = started + self._room_session_seconds
             stage = "audio_bridge"
             if self._bridge_factory is None:
                 from services.web_join_bridge import WebJoinBridge
@@ -310,6 +363,10 @@ class WebJoinHost:
                 raise WebJoinUnavailable("Web Join stopped.")
             capability, session = secrets.token_bytes(32), secrets.token_bytes(32)
             stage = "relay"
+            if self._rehearsal_signer is not None:
+                room_options["rehearsal_proof"] = rehearsal_proof(
+                    self._rehearsal_signer, capability, session,
+                )
             offer = process.open_web_join(
                 session_id=session,
                 capability=capability,
@@ -317,13 +374,15 @@ class WebJoinHost:
                 bridge_token=bridge.token,
                 generation=generation,
                 expires_at_unix=expiry,
+                **room_options,
             )
             # ICE credentials can shorten the sealed offer's lifetime. Publish
             # that exact binding in the fragment, never the requested deadline.
             offer_expiry = offer.expires_at_unix
             if type(offer_expiry) is not int or not time.time() < offer_expiry <= expiry:
                 raise WebJoinUnavailable("Web Join signaling failed.")
-            mailbox = self._mailbox_factory(capability, session, cancel=self._stop)
+            extra = {} if self._rehearsal_signer is None else {"sign": self._rehearsal_signer}
+            mailbox = self._mailbox_factory(capability, session, cancel=self._stop, **extra)
             mailbox.publish_offer(offer.signal)
             with self._lock:
                 if self._stop.is_set():

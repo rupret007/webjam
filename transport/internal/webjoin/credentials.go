@@ -100,15 +100,24 @@ func (c ICEConfig) validate(now time.Time) error {
 // Any timeout, unreadable usage, cap response, invalid service or old unscoped
 // Worker response fails closed. There is no direct-mode quota bypass.
 func FetchICE(ctx context.Context, session, capability [32]byte) (ICEConfig, error) {
+	return FetchRoomICE(ctx, session, capability, nil)
+}
+func FetchRoomICE(ctx context.Context, session, capability [32]byte, proof []byte) (ICEConfig, error) {
+	if proof != nil && len(proof) != 72 {
+		return ICEConfig{}, ErrICE
+	}
 	parsed, err := url.Parse(credentialURL)
 	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.Path != "/turn-credentials" || session == ([32]byte{}) || capability == ([32]byte{}) {
 		return ICEConfig{}, ErrICE
 	}
 	client := &http.Client{Timeout: 12 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}}, CheckRedirect: func(*http.Request, []*http.Request) error { return ErrICE }}
 	defer client.CloseIdleConnections()
-	return fetchICE(ctx, client, parsed.String(), session, capability)
+	return fetchRoomICE(ctx, client, parsed.String(), session, capability, proof)
 }
 func fetchICE(ctx context.Context, client *http.Client, endpoint string, session, capability [32]byte) (ICEConfig, error) {
+	return fetchRoomICE(ctx, client, endpoint, session, capability, nil)
+}
+func fetchRoomICE(ctx context.Context, client *http.Client, endpoint string, session, capability [32]byte, proof []byte) (ICEConfig, error) {
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	token, keyErr := hkdf.Key(sha256.New, capability[:], session[:], Domain+"/turn-token", 32)
@@ -116,7 +125,11 @@ func fetchICE(ctx context.Context, client *http.Client, endpoint string, session
 		return ICEConfig{}, ErrICE
 	}
 	defer clear(token)
-	body, _ := json.Marshal(map[string]string{"session_id": hex.EncodeToString(session[:]), "invite_token": base64.RawURLEncoding.EncodeToString(token), "client": "web"})
+	payload := map[string]string{"session_id": hex.EncodeToString(session[:]), "invite_token": base64.RawURLEncoding.EncodeToString(token), "client": "web"}
+	if proof != nil {
+		payload["rehearsal_proof"] = base64.RawURLEncoding.EncodeToString(proof)
+	}
+	body, _ := json.Marshal(payload)
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return ICEConfig{}, ErrICE
@@ -151,6 +164,9 @@ func fetchICE(ctx context.Context, client *http.Client, endpoint string, session
 	}
 	if len(document.Relays) == 0 {
 		document.Relays = append([]string(nil), providerRelayIPs...)
+	}
+	if proof != nil && document.TTL != 2100 {
+		return ICEConfig{}, ErrICE
 	}
 	for _, s := range document.Servers {
 		for _, u := range s.URLs {

@@ -590,3 +590,67 @@ test("valid chunked credential bodies at the byte limit still receive the normal
     assert.equal(deps.calls.length, 2);
   }
 });
+
+async function rehearsalFixture(extra = {}) {
+  resetWorkerState();
+  const { publicKey, privateKey } = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+  const publicValue = Buffer.from(await crypto.subtle.exportKey("raw", publicKey)).toString("base64url");
+  const config = multiScopeQuotaEnv({ ...env, REHEARSAL_HOST_PUBLIC_KEY: publicValue, ...extra }).env;
+  const input = token({session_id: ID});
+  const digest = Buffer.from(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(ID + ":" + INVITE))).toString("hex");
+  const data = ["webjam-rehearsal-v1","https://worker.test",NOW,digest].join("\n");
+  const signature = Buffer.from(await crypto.subtle.sign("Ed25519", privateKey, new TextEncoder().encode(data))).toString("base64url");
+  const stamp = Buffer.alloc(8);
+  stamp.writeBigUInt64BE(BigInt(NOW));
+  const ticket = {...input, rehearsal_proof:Buffer.concat([stamp,Buffer.from(signature,"base64url")]).toString("base64url")};
+  const deps = upstream();
+  const call = (body, origin = null) => handleRequest(request("/turn-credentials", body, origin), config, deps);
+  return {call, ticket, input, deps, config};
+}
+
+test("one signed admission enables only two scoped mints and never returns the commitment", async () => {
+  const {call,ticket,input,deps} = await rehearsalFixture();
+  const host = await (await call(ticket)).json();
+  assert.equal(host.ttl,2100);
+  assert.deepEqual(host.iceServers[0].urls, ["turn:relay.example:3478"]);
+  assert.equal(deps.calls.length,2);
+  assert.equal((await call(ticket)).status,409);
+  for (const [body,origin,ttl] of [[{...input,invite_token:"B".repeat(43)},null,600],[input,ORIGIN,2100],[input,ORIGIN,600]]) {
+    const result=await call(body,origin);
+    assert.equal(result.status,200);
+    assert.equal(result.headers.has("X-Rehearsal-Result"),false);
+    assert.equal((await result.json()).ttl,ttl);
+    assert.equal(deps.calls.at(-1).body.ttl,ttl);
+  }
+});
+test("a replayed registration proof gets 409 and no per-prefix cap exemption", async () => {
+  const {call,ticket,input} = await rehearsalFixture({MAILBOX_PREFIX_DAILY_REQUESTS:"2"});
+  assert.equal((await call(ticket)).status,200);
+  assert.equal((await call(ticket)).status,409);
+  // The replay was charged to the prefix: one more unsigned request fits, then the cap.
+  assert.equal((await call(input)).status,200);
+  assert.equal((await call(input)).status,429);
+});
+test("registration requires a trusted unexpired host proof and no browser origin", async () => {
+  const {call,ticket,config,deps} = await rehearsalFixture();
+  assert.equal((await call(ticket,ORIGIN)).status,403);
+  assert.equal((await call({...ticket,session_id:"00".repeat(32)})).status,403);
+  deps.nowMs+=31000;
+  assert.equal((await call(ticket)).status,403);
+  deps.nowMs=NOW;
+  delete config.REHEARSAL_HOST_PUBLIC_KEY;
+  assert.equal((await call(ticket)).status,403);
+  assert.equal(deps.calls.length,0);
+});
+test("an unclaimed seat expires and a signed admission never overrides a usage cap",async()=>{
+  const {call,ticket,input,deps,config}=await rehearsalFixture();
+  const limited=upstream(analytics(0,201*1e9));
+  const blocked=await handleRequest(request("/turn-credentials",ticket,null),config,limited);
+  assert.equal(blocked.status,429);
+  assert.equal(limited.calls.length,1);
+  resetWorkerState();
+  deps.nowMs+=180001;
+  const result=await call(input);
+  assert.equal(result.status,200);
+  assert.equal((await result.json()).ttl,600);
+});
