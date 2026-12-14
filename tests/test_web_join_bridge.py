@@ -8,7 +8,7 @@ import time
 import pytest
 
 from services.web_join_bridge import (
-    BridgeError, CLOSE, HELLO, READY, JAMULUS_BYTES, MAX_PCM_BYTES, MAX_QUOTA_BYTES,
+    BridgeError, CLOSE, HELLO, READY, JAMULUS_BYTES, MAX_PCM_BYTES, MAX_QUOTA_BYTES, WEB_FRAMES,
     WebJoinBridge, _control, _parse_control, make_rtp, parse_rtp,
 )
 
@@ -195,7 +195,7 @@ def test_valid_media_flood_fails_closed_at_rate_limit(local_server, caplog):
     bridge.start()
     peer = connect(bridge)
     try:
-        for seq in range(32):
+        for seq in range(160):
             try:
                 peer.send(make_rtp(b"opus", seq, seq * 960))
             except ConnectionRefusedError:
@@ -310,3 +310,24 @@ def test_os_scheduling_pause_discards_stale_audio_without_burst_or_disconnect():
     assert not bridge.closed.is_set()
     bridge._pace_audio(10.001, next_tick)
     assert len(bridge._jam.sent) == 1
+
+
+def test_stalled_backlog_is_dropped_without_closing_the_seat():
+    # A 600 ms cellular or scheduler stall delivers 30 packets of 20 ms together.
+    bridge = WebJoinBridge(22125)
+    pcm = b"\0" * (WEB_FRAMES * 4)
+    for burst in range(5):
+        start = 1.0 + burst * 2.0
+        for index in range(30):
+            bridge._queue_browser_audio(pcm, now=start + index * 0.0001)
+        bridge._input.clear()
+    assert bridge.browser_audio_dropped > 0
+
+
+def test_sustained_double_rate_media_still_fails_closed():
+    bridge = WebJoinBridge(22126)
+    pcm = b"\0" * (WEB_FRAMES * 4)
+    with pytest.raises(BridgeError, match="media rate limit"):
+        for index in range(1000):
+            bridge._queue_browser_audio(pcm, now=1.0 + index * 0.01)
+            bridge._input.clear()
