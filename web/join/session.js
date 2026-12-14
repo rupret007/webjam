@@ -34,8 +34,8 @@ export async function gatherAnswerSDP(pc, signal, { timeout = 15000, allowReview
   return policySdp(pc.localDescription?.sdp ?? "", { allowReviewedAllocations });
 }
 export class WebJoinSession {
-  constructor({ origin, invite, stream, audioContext, onStatus = () => {}, onTrack = () => {}, onLatency = () => {}, onRoute = () => {}, onError = () => {} }) {
-    Object.assign(this, { invite, stream, audioContext, onStatus, onTrack, onLatency, onRoute, onError });
+  constructor({ origin, invite, stream, audioContext, onStatus = () => {}, onTrack = () => {}, onLatency = () => {}, onRoute = () => {}, onError = () => {}, onStep = () => {} }) {
+    Object.assign(this, { invite, stream, audioContext, onStatus, onTrack, onLatency, onRoute, onError, onStep });
     this.controller = new AbortController();
     this.mailbox = new Mailbox(origin, invite, { signal: this.controller.signal });
     this.authorized = false; this.quotaBytes = SESSION_BYTES; this.previousBytes = 0;
@@ -44,10 +44,12 @@ export class WebJoinSession {
     this._jitterAdaptation = { targetMs: 20, lastChangeAt: 0 };
     this.stream.getAudioTracks().forEach((track) => { track.enabled = false; });
   }
+  _step(name) { this._steps ||= new Set(); if (this._steps.has(name)) return; this._steps.add(name); try { this.onStep(name); } catch {} }
   async join() {
     const signal = this.controller.signal;
     this.onStatus("Checking the host invitation…");
     const offer = validateOffer(this.invite, await open(this.invite, await this.mailbox.receive("offer")));
+    this._step("offer received");
     const remoteSDP = policySdp(offer.sdp, { remote: true });
     const credentials = await this.mailbox.credentials();
     this.accessExpiresAt = credentials.expiresAt;
@@ -55,6 +57,7 @@ export class WebJoinSession {
     const certificate = await RTCPeerConnection.generateCertificate({ name: "ECDSA", namedCurve: "P-256" });
     if (signal.aborted) throw new DOMException("Stopped", "AbortError");
     const pc = this.pc = new RTCPeerConnection({ certificates: [certificate], iceServers: credentials.iceServers, iceTransportPolicy: "all", bundlePolicy: "max-bundle" });
+    pc.addEventListener("iceconnectionstatechange", () => { if (pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed") this._step("ICE connected"); });
     // ICE prioritizes direct srflx pairs; already-gathered TURN UDP/TCP/TLS
     // candidates let restrictive networks fall back within the same deadline.
     this.onStatus("Connecting directly, with free relay fallback…");
@@ -62,6 +65,7 @@ export class WebJoinSession {
       tuneReceiver(event.receiver, this._jitterAdaptation.targetMs);
       this._inboundReceiver = event.receiver;
       const stream = event.streams[0] || new MediaStream([event.track]);
+      this._step("audio track received");
       if (this.authorized) this.onTrack(stream); else this.pendingStream = stream;
     });
     pc.addEventListener("connectionstatechange", () => {
@@ -88,7 +92,7 @@ export class WebJoinSession {
         channel.addEventListener("open", prove);
         channel.addEventListener("message", (message) => {
           if (!sent || message.data !== "authorized" || this.authorized) { reject(new Error("Invalid enrollment response")); this.fail(new Error("Invalid enrollment response")); return; }
-          this.authorized = true; resolve();
+          this.authorized = true; this._step("host authorized"); resolve();
         });
         channel.addEventListener("close", () => {
           if (!signal.aborted) this.fail(new Error(this.authorized ? JOIN_SIGNAL.SESSION_ENDED : JOIN_SIGNAL.ICE_CONNECTION_FAILED));
@@ -107,6 +111,7 @@ export class WebJoinSession {
     const sdp = await gatherAnswerSDP(pc, signal, { allowReviewedAllocations: offerHasReviewedAllocation(remoteSDP) });
     answer = { ...offer, kind: "answer", guest_pin: sdpFingerprint(sdp), sdp };
     await this.mailbox.send("answer", await seal(this.invite, answer));
+    this._step("answer posted");
     let timer;
     const stopped = new Promise((_, reject) => { signal.addEventListener("abort", () => reject(new DOMException("Stopped", "AbortError")), { once: true }); });
     try {

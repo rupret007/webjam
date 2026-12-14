@@ -9,6 +9,10 @@ import {
 import { JOIN_SIGNAL, applyJoinFailure, clearJoinFailure, mapJoinError } from "./errors.js";
 
 const $ = (id) => document.getElementById(id);
+const stepList = $("steps");
+let stepsStart = performance.now();
+function resetSteps() { if (stepList) stepList.textContent = ""; stepsStart = performance.now(); }
+function addStep(name) { if (!stepList) return; const item = document.createElement("li"); item.textContent = ((performance.now() - stepsStart) / 1000).toFixed(1) + " s: " + name; stepList.appendChild(item); }
 const failureElements = () => ({
   status: $("status"),
   hint: $("error-hint"),
@@ -364,6 +368,7 @@ async function startJoin() {
     if (!watchMicrophone(stream.getAudioTracks()[0], attempt.signal, () => {
       leave(undefined, new Error(JOIN_SIGNAL.MICROPHONE_ENDED));
     })) return;
+    resetSteps();
     const joinedSession = new WebJoinSession({
       origin: RELAY_ORIGIN,
       invite,
@@ -373,6 +378,7 @@ async function startJoin() {
         if (!isCurrent()) return;
         $("status").textContent = message;
       },
+      onStep: (name) => { if (isCurrent()) addStep(name); },
       onLatency: (milliseconds) => {
         if (!isCurrent()) return;
         $("latency").textContent =
