@@ -591,11 +591,11 @@ test("valid chunked credential bodies at the byte limit still receive the normal
   }
 });
 
-async function rehearsalFixture() {
+async function rehearsalFixture(extra = {}) {
   resetWorkerState();
   const { publicKey, privateKey } = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
   const publicValue = Buffer.from(await crypto.subtle.exportKey("raw", publicKey)).toString("base64url");
-  const config = multiScopeQuotaEnv({ ...env, REHEARSAL_HOST_PUBLIC_KEY: publicValue }).env;
+  const config = multiScopeQuotaEnv({ ...env, REHEARSAL_HOST_PUBLIC_KEY: publicValue, ...extra }).env;
   const input = token({session_id: ID});
   const digest = Buffer.from(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(ID + ":" + INVITE))).toString("hex");
   const data = ["webjam-rehearsal-v1","https://worker.test",NOW,digest].join("\n");
@@ -622,6 +622,14 @@ test("one signed admission enables only two scoped mints and never returns the c
     assert.equal((await result.json()).ttl,ttl);
     assert.equal(deps.calls.at(-1).body.ttl,ttl);
   }
+});
+test("a replayed registration proof gets 409 and no per-prefix cap exemption", async () => {
+  const {call,ticket,input} = await rehearsalFixture({MAILBOX_PREFIX_DAILY_REQUESTS:"2"});
+  assert.equal((await call(ticket)).status,200);
+  assert.equal((await call(ticket)).status,409);
+  // The replay was charged to the prefix: one more unsigned request fits, then the cap.
+  assert.equal((await call(input)).status,200);
+  assert.equal((await call(input)).status,429);
 });
 test("registration requires a trusted unexpired host proof and no browser origin", async () => {
   const {call,ticket,config,deps} = await rehearsalFixture();

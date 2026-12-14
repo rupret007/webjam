@@ -1,4 +1,4 @@
-import { applyRehearsal } from "./rehearsal.js";
+import { applyRehearsal, rehearsalRegistrable } from "./rehearsal.js";
 /**
  * Shared Durable Object quota: daily counters plus per-IP rate.
  * Stored in one SQLite-backed DO so limits are not per Worker isolate.
@@ -318,6 +318,17 @@ export function planQuotaOperations({
     ops.push({ kind: "expireNet", rows: expireNet, shares: "global" });
   }
   return ops;
+}
+
+// Read-only form of applyQuota's first (per-minute) check. Writes nothing.
+export function rateAllows(state, { ip, nowMs, limits }) {
+  const key = rateKey(ip);
+  if (!key) return false;
+  if (state == null || typeof state !== "object" || state.day !== utcDayKey(nowMs)) return true;
+  const window = Math.floor(nowMs / RATE_WINDOW_MS);
+  const prefix = prefix48(ip);
+  const keys = prefix === key ? [key] : [key, prefix];
+  return keys.every((k) => (Number(state.ipBuckets?.[`${k}:${window}`]) || 0) + 1 <= limits.perMinute);
 }
 
 export function applyQuota(state, { ip, nowMs, rowWrites = 0, limits, charge = "all", operations, hostSigned = false }) {
@@ -666,6 +677,12 @@ export class MailboxQuota {
       } else {
         return quotaResponse(503, "unreadable");
       }
+      if (chargeRaw === "peek") {
+        const limits = quotaLimits(this.env ?? globalThis.WEBJAM_QUOTA_ENV ?? {}, scope);
+        return rateAllows(state, { ip, nowMs, limits })
+          ? quotaResponse(200, "ok")
+          : quotaResponse(429, "rate", nowMs);
+      }
       delete state.knownPrefixes;
       delete state.netShares;
       state.knownPrefixes = {};
@@ -698,7 +715,11 @@ export class MailboxQuota {
         netRow && netRow.rowWrites,
         limits.netDailyRowWrites,
       );
-      const hostSigned = request.headers.get("X-WebJam-Host-Signed") === "1";
+      // A registration is host-signed only while its digest is still unspent,
+      // so a replayed proof gets neither the seat nor the cap exemption.
+      const registering = request.headers.get("X-Rehearsal-Register") === "1";
+      const hostSigned = request.headers.get("X-WebJam-Host-Signed") === "1" &&
+        (!registering || (scope === "web" && rehearsalRegistrable(state, request, nowMs)));
       const mailboxWrites = charge === "rate" ? 0 : writes;
       const operations = planQuotaOperations({
         charge,

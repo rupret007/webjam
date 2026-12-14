@@ -24,7 +24,17 @@ export async function rehearsalAction(request, body, env, nowMs) {
   } catch { return null; }
 }
 
-// Optional host mailbox signature: "<unix seconds>.<64-byte Ed25519, base64url>".
+// Only a successfully imported key is cached; a failed import is retried.
+let mailboxKey = null;
+async function mailboxPublicKey(publicKey) {
+  if (mailboxKey?.raw === publicKey) return mailboxKey.key;
+  const key = await crypto.subtle.importKey("raw", decode(publicKey), "Ed25519", false, ["verify"]);
+  mailboxKey = { raw: publicKey, key };
+  return key;
+}
+
+// Optional host mailbox signature: "<unix seconds>.<64-byte Ed25519, base64url>"
+// over "webjam-host-mailbox-v2\n<host>\n<method>\n<path>\n<unix seconds>".
 // Anything missing, stale or invalid is simply unsigned; it is never an error.
 export async function hostMailboxSigned(request, env, nowMs) {
   const publicKey = env.REHEARSAL_HOST_PUBLIC_KEY;
@@ -34,12 +44,23 @@ export async function hostMailboxSigned(request, env, nowMs) {
   const match = /^(\d{1,12})\.([\w-]{86})$/.exec(header);
   if (!match) return false;
   const at = Number(match[1]);
-  if (!Number.isSafeInteger(at) || Math.abs(nowMs - at * 1000) > 30000) return false;
+  const age = nowMs - at * 1000;
+  if (!Number.isSafeInteger(at) || age < -5000 || age > 30000) return false;
   try {
-    const key = await crypto.subtle.importKey("raw", decode(publicKey), "Ed25519", false, ["verify"]);
-    const message = encoder.encode(["webjam-host-mailbox-v1", request.method, new URL(request.url).pathname, at].join("\n"));
+    const key = await mailboxPublicKey(publicKey);
+    const url = new URL(request.url);
+    const message = encoder.encode(["webjam-host-mailbox-v2", url.host, request.method, url.pathname, at].join("\n"));
     return await crypto.subtle.verify("Ed25519", key, decode(match[2]), message);
   } catch { return false; }
+}
+
+// True only when applyRehearsal would approve this registration (unspent digest).
+export function rehearsalRegistrable(state, request, now) {
+  const digest = request.headers.get("X-Rehearsal-Digest");
+  if (request.headers.get("X-Rehearsal-Register") !== "1") return false;
+  if (!digest || !/^[a-f0-9]{64}$/.test(digest)) return false;
+  const seats = (state.rehearsals ?? []).filter(s => s.until > now);
+  return seats.length < 16 && !seats.some(s => s.digest === digest);
 }
 
 // Executed inside the existing web daily quota read/modify/write, without

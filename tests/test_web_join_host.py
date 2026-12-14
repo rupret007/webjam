@@ -664,6 +664,58 @@ def test_mailbox_https_uses_packaged_roots_and_rejects_redirects(monkeypatch):
     assert redirect_type().redirect_request(None, None, 302, "", {}, "https://invalid") is None
 
 
+def _capture_mailbox_requests(monkeypatch):
+    import services.web_join_host as module
+
+    sent = []
+
+    class Response:
+        status = 204
+        def __enter__(self):
+            return self
+        def __exit__(self, *_args):
+            pass
+        def read(self, _limit):
+            return b""
+
+    def opener(*_handlers):
+        def open_(request, **_kwargs):
+            sent.append(request)
+            return Response()
+        return SimpleNamespace(open=open_)
+
+    monkeypatch.setattr(module, "build_opener", opener)
+    return sent
+
+
+def test_mailbox_signature_binds_worker_host_method_and_path(monkeypatch):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    import services.web_join_host as module
+
+    sent = _capture_mailbox_requests(monkeypatch)
+    key = Ed25519PrivateKey.generate()
+    mailbox = WebJoinMailbox(b"k" * 32, b"s" * 32, sign=key.sign)
+    assert mailbox._http("GET", "/mailbox/test/offer?client=web", None) == (204, None)
+    header = sent[0].get_header("X-webjam-host-signature")
+    at, signature = header.split(".", 1)
+    host = module.MAILBOX_ORIGIN.split("://", 1)[1]
+    message = f"webjam-host-mailbox-v2\n{host}\nGET\n/mailbox/test/offer\n{at}".encode()
+    raw = base64.urlsafe_b64decode(signature + "=" * (-len(signature) % 4))
+    key.public_key().verify(raw, message)
+
+
+def test_mailbox_signing_failure_sends_request_unsigned(monkeypatch):
+    sent = _capture_mailbox_requests(monkeypatch)
+
+    def broken_sign(_message):
+        raise RuntimeError("private signer failure")
+
+    mailbox = WebJoinMailbox(b"k" * 32, b"s" * 32, sign=broken_sign)
+    assert mailbox._http("GET", "/mailbox/test/offer?client=web", None) == (204, None)
+    assert len(sent) == 1
+    assert sent[0].get_header("X-webjam-host-signature") is None
+
+
 def test_mailbox_missing_packaged_roots_never_falls_back(monkeypatch):
     import services.web_join_host as module
     calls = []

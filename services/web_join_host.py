@@ -14,6 +14,7 @@ import ssl
 import threading
 import time
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 from cryptography.hazmat.primitives import hashes
@@ -115,14 +116,15 @@ def decode_chunk(
     return raw[1], raw[2:]
 
 
-def host_mailbox_signature(sign, method: str, path: str) -> str:
+def host_mailbox_signature(sign, host: str, method: str, path: str) -> str:
     """Header value proving the room host made this mailbox request.
 
-    The worker verifies it within 30 s; a bad or stale value only means the
-    request is counted as unsigned, so it is never required for correctness.
+    Bound to the worker host, method and path. The worker accepts it from 5 s
+    ahead to 30 s behind its clock; a bad or stale value only means the request
+    is counted as unsigned, so it is never required for correctness.
     """
     at = int(time.time())
-    message = f"webjam-host-mailbox-v1\n{method}\n{path}\n{at}".encode("ascii")
+    message = f"webjam-host-mailbox-v2\n{host}\n{method}\n{path}\n{at}".encode("ascii")
     return f"{at}.{_b64(sign(message))}"
 
 
@@ -150,12 +152,17 @@ class WebJoinMailbox:
             None if body is None else json.dumps(body, separators=(",", ":")).encode()
         )
         headers = {"Content-Type": "application/json", "User-Agent": "WebJam"}
+        url = MAILBOX_ORIGIN + path
         if self._sign is not None:
-            headers["X-WebJam-Host-Signature"] = host_mailbox_signature(
-                self._sign, method, path.split("?", 1)[0]
-            )
+            try:
+                target = urlsplit(url)
+                headers["X-WebJam-Host-Signature"] = host_mailbox_signature(
+                    self._sign, target.netloc, method, target.path
+                )
+            except Exception:
+                pass  # Optional: the request simply goes out unsigned.
         request = Request(
-            MAILBOX_ORIGIN + path,
+            url,
             data=data,
             method=method,
             headers=headers,

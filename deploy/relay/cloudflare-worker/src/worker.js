@@ -28,6 +28,7 @@ import {
 import {
   MailboxQuota,
   applyQuota,
+  rateAllows,
   emptyQuotaState,
   quotaLimits,
   quotaScope,
@@ -157,8 +158,40 @@ async function enforceAccess(request, env, deps, nowMs, rowWrites, charge = "all
     const denied = await enforceScope(request, env, nowMs, rowWrites, charge, "web", rehearsal, hostSigned);
     if (denied) return denied;
   }
+  // A registration's exemption follows only a confirmed, unspent seat.
+  const routeSigned = hostSigned && (!rehearsal?.register || rehearsal.result === "approved");
   return enforceScope(request, env, nowMs, rowWrites, charge,
-    quotaScope(new URL(request.url).pathname), null, hostSigned);
+    quotaScope(new URL(request.url).pathname), null, routeSigned);
+}
+
+// Read-only per-minute check, so a flood of forged signatures is refused
+// before any Ed25519 verify. Mirrors the first check of the charged call.
+async function rateGate(request, env, deps, nowMs, web) {
+  if (typeof deps.enforceAccess === "function") return null;
+  const scopes = web ? ["web", "mailbox"] : ["mailbox"];
+  const ip = clientIP(request.headers);
+  for (const scope of scopes) {
+    if (env.MAILBOX_QUOTA && typeof env.MAILBOX_QUOTA.idFromName === "function") {
+      try {
+        const stub = env.MAILBOX_QUOTA.get(env.MAILBOX_QUOTA.idFromName(scope));
+        const response = await stub.fetch(new Request("https://quota/check", {
+          method: "POST",
+          headers: {
+            "CF-Connecting-IP": ip,
+            "X-WebJam-Now": String(nowMs),
+            "X-WebJam-Quota-Scope": scope,
+            "X-WebJam-Quota-Charge": "peek",
+          },
+        }));
+        if (response.status === 429) return response;
+      } catch {
+        return null;
+      }
+    } else if (!rateAllows(quotaStates[scope], { ip, nowMs, limits: quotaLimits(applyQuotaEnv(env), scope) })) {
+      return quotaResponse(429, "rate", nowMs);
+    }
+  }
+  return null;
 }
 
 async function enforceScope(request, env, nowMs, rowWrites, charge, scope, rehearsal = null, hostSigned = false) {
@@ -195,7 +228,8 @@ async function enforceScope(request, env, nowMs, rowWrites, charge, scope, rehea
     rowWrites,
     limits: quotaLimits(applyQuotaEnv(env), scope),
     charge,
-    hostSigned,
+    // Isolate memory cannot confirm an unspent registration.
+    hostSigned: hostSigned && !rehearsal?.register,
   });
   if (decision.allow) {
     return null;
@@ -234,7 +268,12 @@ async function handleMailbox(request, env, deps, mailbox, nowMs, web) {
   // Only a non-mutating handshake must accept before the daily charge.
   // POST/DELETE that merely carry Upgrade still mutate if they run first.
   const websocket = isWebsocketUpgrade(request) && writes === 0;
-  const hostSigned = await hostMailboxSigned(request, env, nowMs);
+  let hostSigned = false;
+  if (request.headers.has("X-WebJam-Host-Signature")) {
+    const limited = await rateGate(request, env, deps, nowMs, web);
+    if (limited) return limited;
+    hostSigned = await hostMailboxSigned(request, env, nowMs);
+  }
   const denied = await enforceAccess(
     request,
     env,
@@ -325,9 +364,11 @@ async function handleAllowedRequest(request, env, deps) {
   const rehearsal = web ? await rehearsalAction(request, body, env, nowMs) : null;
   if (registration && !rehearsal?.register) return errorResponse(403, "unauthorized");
   // Only a verified Ed25519 host proof is host-signed; a bare digest is not.
+  // The quota DO further drops the flag unless the digest is still unspent.
   const hostSigned = rehearsal?.register === true;
   if (web && !preliminaryWeb) {
-    const webRateDenied = await enforceScope(request, env, nowMs, 0, "rate", "web", null, hostSigned);
+    const webRateDenied = await enforceScope(request, env, nowMs, 0, "rate", "web",
+      hostSigned ? { digest: rehearsal.digest, register: true } : null, hostSigned);
     if (webRateDenied) return webRateDenied;
   }
   const denied = await enforceAccess(request, env, deps, nowMs, 0, "daily", web, rehearsal, hostSigned);
