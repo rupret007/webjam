@@ -130,3 +130,64 @@ func TestWebJoinOfferExpiryIsRequiredAndExclusive(t *testing.T) {
 		}
 	}
 }
+
+func TestWebJoinRoomSessionRequiresExplicitHostRequest(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	const field = "room_session_expires_at_unix"
+	parse := func(body map[string]any) (Command, error) {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ParseCommandAt(raw, now)
+	}
+	body := webOpen(t)
+	cmd, err := parse(body)
+	if err != nil || !cmd.WebJoin.roomSessionExpires.IsZero() {
+		t.Fatal("ordinary host opted into a room session")
+	}
+	body["rehearsal_proof"] = base64.RawURLEncoding.EncodeToString(append([]byte{1}, make([]byte, 71)...))
+	if _, err := parse(body); err == nil {
+		t.Fatal("proof accepted without a room lifetime")
+	}
+	body[field] = now.Unix() + 2100
+	cmd, err = parse(body)
+	if err != nil || len(cmd.WebJoin.rehearsalProof) != 72 {
+		t.Fatal("signed room command rejected")
+	}
+	proof := cmd.WebJoin.rehearsalProof
+	cmd.ClearSensitive()
+	if proof[0] != 0 {
+		t.Fatal("uncleared proof")
+	}
+	body["rehearsal_proof"] = "bad"
+	if _, err := parse(body); err == nil {
+		t.Fatal("accepted malformed proof")
+	}
+	delete(body, "rehearsal_proof")
+	body[field] = now.Unix() + 3600
+	cmd, err = parse(body)
+	if err != nil || cmd.WebJoin.roomSessionExpires.Unix() != now.Unix()+3600 ||
+		cmd.WebJoin.expires.Unix() != now.Unix()+300 {
+		t.Fatal("room opt-in must preserve the invitation deadline")
+	}
+	for _, bad := range []any{nil, true, "1700003600", 1700001000.5, -1, 1700000299, 1700000300, 1700003601} {
+		body[field] = bad
+		if _, err := parse(body); err == nil {
+			t.Fatalf("accepted invalid room deadline %v", bad)
+		}
+	}
+	body[field] = now.Unix() + 3600
+	for _, bad := range []int64{now.Unix(), now.Unix() + 601} {
+		body["expires_at_unix"] = bad
+		if _, err := parse(body); err == nil {
+			t.Fatal("room opt-in bypassed enrollment deadline")
+		}
+	}
+	for _, op := range []string{"web_join_close", "web_join_answer"} {
+		msg := map[string]any{"version": 1, "id": 2, "type": op, "generation": 1, field: now.Unix() + 3600}
+		if _, err := parse(msg); err == nil {
+			t.Fatalf("accepted session deadline on %s", op)
+		}
+	}
+}

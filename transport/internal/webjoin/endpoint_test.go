@@ -70,7 +70,10 @@ type labPeer struct {
 
 func newLabPeer(t *testing.T, mutate func(*Signal)) *labPeer {
 	t.Helper()
-	cfg := testConfig()
+	return newLabPeerWithConfig(t, testConfig(), mutate)
+}
+func newLabPeerWithConfig(t *testing.T, cfg Config, mutate func(*Signal)) *labPeer {
+	t.Helper()
 	host, err := newEndpoint(context.Background(), cfg, true)
 	if err != nil {
 		t.Fatal(err)
@@ -632,5 +635,111 @@ func TestPionRejectsCertificateDifferentFromSealedPin(t *testing.T) {
 	}
 	if p.host.Authorized() {
 		t.Fatal("wrong actual DTLS certificate enrolled")
+	}
+}
+
+func TestRoomSessionRequiresEnrollmentAndIsBoundedByICE(t *testing.T) {
+	for _, tt := range []struct {
+		name                  string
+		room, ice, admit, end time.Duration
+	}{
+		{"default", 0, time.Hour, time.Minute, time.Minute},
+		{"room", 30 * time.Minute, time.Hour, time.Minute, 30 * time.Minute},
+		{"ice", time.Hour, 15 * time.Minute, time.Minute, 15 * time.Minute},
+		{"short_ice", time.Hour, 45 * time.Second, 45 * time.Second, 45 * time.Second},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := testConfig()
+			start := time.Now().Truncate(time.Second)
+			cfg.ExpiresAt = start.Add(time.Minute)
+			cfg.ICE.ExpiresAt = start.Add(tt.ice)
+			if tt.room > 0 {
+				cfg.RoomSessionExpiresAt = start.Add(tt.room)
+			}
+			p := newLabPeerWithConfig(t, cfg, nil)
+			admit := start.Add(tt.admit)
+			if p.answer.ExpiresAt != admit.Unix() || p.host.OfferExpiresAt() != admit.Unix() {
+				t.Fatal("room duration changed the sealed enrollment deadline")
+			}
+			if err := p.apply(t); err != nil {
+				t.Fatal(err)
+			}
+			if !p.host.expired(admit) {
+				t.Fatal("applying an answer extended a session without a proof")
+			}
+			p.enroll(t)
+			end := start.Add(tt.end)
+			if p.host.expired(end.Add(-time.Nanosecond)) || !p.host.expired(end) {
+				t.Fatal("incorrect enrolled deadline")
+			}
+		})
+	}
+}
+
+func TestRoomSessionRejectsLateProof(t *testing.T) {
+	cfg := testConfig()
+	cfg.ICE.ExpiresAt = time.Now().Add(time.Hour)
+	cfg.RoomSessionExpiresAt = time.Now().Add(30 * time.Minute)
+	p := newLabPeerWithConfig(t, cfg, nil)
+	if err := p.apply(t); err != nil {
+		t.Fatal(err)
+	}
+	_ = p.dataChannel(t)
+	proof, err := EnrollmentProof(p.cfg.Capability, p.cfg.SessionID, p.answer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.host.authorize(proof, time.Unix(p.answer.ExpiresAt, 0)); err != ErrExpired || p.host.Authorized() {
+		t.Fatalf("room deadline allowed a late enrollment: %v", err)
+	}
+}
+
+func TestRoomSessionRejectsUnsafeWindows(t *testing.T) {
+	for _, name := range []string{"missing_ice", "expired_ice", "too_long", "before_invite", "long_invite"} {
+		t.Run(name, func(t *testing.T) {
+			cfg := testConfig()
+			cfg.ICE.ExpiresAt = time.Now().Add(time.Hour)
+			cfg.RoomSessionExpiresAt = time.Now().Add(30 * time.Minute)
+			switch name {
+			case "missing_ice":
+				cfg.ICE.ExpiresAt = time.Time{}
+			case "expired_ice":
+				cfg.ICE.ExpiresAt = time.Now().Add(-time.Second)
+			case "too_long":
+				cfg.RoomSessionExpiresAt = time.Now().Add(61 * time.Minute)
+			case "before_invite":
+				cfg.RoomSessionExpiresAt = cfg.ExpiresAt.Add(-time.Second)
+			case "long_invite":
+				cfg.ExpiresAt = time.Now().Add(11 * time.Minute)
+			}
+			endpoint, err := newEndpoint(context.Background(), cfg, true)
+			if endpoint != nil {
+				_ = endpoint.Close()
+			}
+			if err != ErrConfig {
+				t.Fatalf("accepted invalid room session window: %v", err)
+			}
+		})
+	}
+}
+
+func TestRoomProofTravelsOnExistingRequestAndRejectsUnqualifiedRelay(t *testing.T) {
+	var proof [72]byte
+	proof[0] = 7
+	for _, ttl := range []int{600, 2100, 3600} {
+		var calls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			var payload map[string]string
+			if json.NewDecoder(r.Body).Decode(&payload) != nil || len(payload) != 4 || payload["rehearsal_proof"] != base64.RawURLEncoding.EncodeToString(proof[:]) || r.URL.RawQuery != "" {
+				t.Error("unexpected credential request")
+			}
+			json.NewEncoder(w).Encode(map[string]any{"client": "web", "ttl": ttl, "quota_bytes": MaxSessionBytes, "iceServers": []map[string]any{{"urls": []string{"turn:turn.cloudflare.com:3478"}, "username": "temporary", "credential": "fixture"}}})
+		}))
+		_, err := fetchRoomICE(context.Background(), server.Client(), server.URL, [32]byte{1}, [32]byte{2}, proof[:])
+		server.Close()
+		if calls.Load() != 1 || (err == nil) != (ttl == 2100) {
+			t.Fatal("wrong lifetime or extra request")
+		}
 	}
 }

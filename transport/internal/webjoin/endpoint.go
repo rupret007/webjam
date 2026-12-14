@@ -21,6 +21,8 @@ import (
 	"github.com/pion/rtp"
 	"github.com/pion/transport/v4/stdnet"
 	"github.com/pion/webrtc/v4"
+
+	"github.com/rupret007/webjam/transport/internal/limits"
 )
 
 const (
@@ -28,6 +30,9 @@ const (
 	ConnectTimeout    = 25 * time.Second
 	EnrollmentTimeout = 10 * time.Second
 	IdleTimeout       = 30 * time.Second
+
+	// MaxRoomSessionLifetime bounds host opt-in from preparation, not enrollment.
+	MaxRoomSessionLifetime = time.Hour
 )
 
 type Packet struct {
@@ -51,6 +56,10 @@ type Config struct {
 	ExpiresAt  time.Time
 	ICE        ICEConfig
 	Bridge     Bridge
+
+	// Zero preserves the original ExpiresAt cutoff for all audio. Only an
+	// enrolled room guest may use a later deadline, never past ICE expiry.
+	RoomSessionExpiresAt time.Time
 }
 type Endpoint struct {
 	cfg                      Config
@@ -97,6 +106,15 @@ func newEndpoint(ctx context.Context, cfg Config, lab bool) (*Endpoint, error) {
 	}
 	if cfg.ICE.QuotaBytes > MaxSessionBytes {
 		return nil, ErrConfig
+	}
+	if end := cfg.RoomSessionExpiresAt; !end.IsZero() {
+		if cfg.ExpiresAt.After(now.Add(limits.MaxEnrollmentLifetime)) || !end.After(cfg.ExpiresAt) ||
+			end.After(now.Add(MaxRoomSessionLifetime)) || !cfg.ICE.ExpiresAt.After(now) {
+			return nil, ErrConfig
+		}
+		if cfg.ICE.ExpiresAt.Before(end) {
+			cfg.RoomSessionExpiresAt = cfg.ICE.ExpiresAt
+		}
 	}
 	if cfg.ICE.ExpiresAt.Before(cfg.ExpiresAt) && !cfg.ICE.ExpiresAt.IsZero() {
 		cfg.ExpiresAt = cfg.ICE.ExpiresAt
@@ -484,6 +502,17 @@ func (e *Endpoint) sendMix() {
 		}
 	}
 }
+
+func (e *Endpoint) expired(now time.Time) bool {
+	// The offer and proof always use the short enrollment deadline. Only
+	// authorize can promote an existing connection to the host's room window.
+	end := e.cfg.ExpiresAt
+	if !e.cfg.RoomSessionExpiresAt.IsZero() && e.authorized.Load() {
+		end = e.cfg.RoomSessionExpiresAt
+	}
+	return !end.After(now)
+}
+
 func (e *Endpoint) watch() {
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
@@ -493,7 +522,7 @@ func (e *Endpoint) watch() {
 			e.stop(ErrClosed)
 			return
 		case now := <-ticker.C:
-			if !e.cfg.ExpiresAt.After(now) {
+			if e.expired(now) {
 				e.stop(ErrExpired)
 				return
 			}
