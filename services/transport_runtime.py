@@ -1059,8 +1059,22 @@ class TransportProcess:
     def open_web_join(
         self, *, session_id: bytes, capability: bytes, bridge_port: int,
         bridge_token: bytes, generation: int, expires_at_unix: int,
+        room_session_expires_at_unix: int | None = None, rehearsal_proof: bytes | None = None,
     ) -> TransportEvent:
         """Explicit session opt-in; all network configuration stays compiled."""
+        expiry = self._command_int(expires_at_unix, minimum=1, maximum=2**63 - 1)
+        room_options = {}
+        if rehearsal_proof is not None:
+            if room_session_expires_at_unix is None:
+                raise ValueError("A rehearsal proof requires a room session.")
+            room_options["rehearsal_proof"] = _encode_fixed_private(rehearsal_proof, 72)
+        if room_session_expires_at_unix is not None:
+            now = int(time.time())
+            if not now < expiry <= now + 600:
+                raise ValueError("Invalid enrollment deadline.")
+            room_options["room_session_expires_at_unix"] = self._command_int(
+                room_session_expires_at_unix, minimum=expiry + 1, maximum=now + 3600,
+            )
         event = self._request(
             "web_join_open", timeout=40,
             session_id=_encode_fixed_private(session_id, 32),
@@ -1068,7 +1082,8 @@ class TransportProcess:
             bridge_token=_encode_fixed_private(bridge_token, 32),
             bridge_port=self._command_int(bridge_port, minimum=1, maximum=65535),
             generation=self._command_int(generation, minimum=1, maximum=2**32 - 1),
-            expires_at_unix=self._command_int(expires_at_unix, minimum=1, maximum=2**63 - 1),
+            expires_at_unix=expiry,
+            **room_options,
         )
         if (
             event.event_type != "web_join_offer"

@@ -40,6 +40,10 @@ PCM_BYTES_PER_SECOND = SAMPLE_RATE * CHANNELS * 2
 MAX_PCM_BYTES = PCM_BYTES_PER_SECOND * 60 // 1000
 BROWSER_BURST_BYTES = PCM_BYTES_PER_SECOND // 4
 BROWSER_MAX_BYTES_PER_SECOND = PCM_BYTES_PER_SECOND * 5 // 4
+# Audio over the burst budget is dropped, not fatal: cellular and scheduler
+# stalls deliver a backlog together. Only sustained excess fails closed.
+BROWSER_EXCESS_LIMIT_BYTES = PCM_BYTES_PER_SECOND
+BROWSER_EXCESS_LEAK_PER_SECOND = PCM_BYTES_PER_SECOND // 5
 HELLO = b"WJWB1"
 READY = b"WJWA1"
 CLOSE = b"WJWC1"
@@ -275,6 +279,8 @@ class WebJoinBridge:
         self._input, self._output = bytearray(), bytearray()
         self._browser_budget = BROWSER_BURST_BYTES
         self._last_browser_packet = 0.0
+        self._browser_excess = 0
+        self.browser_audio_dropped = 0
         self._last_sequence = None
         self._control_count = 0
         self._pending: dict[tuple[int, int], tuple[bytes, float]] = {}
@@ -409,13 +415,17 @@ class WebJoinBridge:
     def _queue_browser_audio(self, pcm: bytes, now: float) -> None:
         # Limit decoded media by arrival rate. Playback backlog can recur at a
         # normal media rate when the network or the local scheduler batches packets.
-        self._browser_budget = min(
-            BROWSER_BURST_BYTES,
-            self._browser_budget + (now - self._last_browser_packet) * BROWSER_MAX_BYTES_PER_SECOND,
-        )
+        elapsed = max(0.0, now - self._last_browser_packet)
+        self._browser_budget = min(BROWSER_BURST_BYTES, self._browser_budget + elapsed * BROWSER_MAX_BYTES_PER_SECOND)
+        self._browser_excess = max(0, self._browser_excess - elapsed * BROWSER_EXCESS_LEAK_PER_SECOND)
         self._last_browser_packet = now
         if len(pcm) > self._browser_budget:
-            raise BridgeError("browser audio exceeded the media rate limit")
+            # A delivered backlog is stale for live playing: drop it and stay up.
+            self._browser_excess += len(pcm)
+            self.browser_audio_dropped += 1
+            if self._browser_excess > BROWSER_EXCESS_LIMIT_BYTES:
+                raise BridgeError("browser audio exceeded the media rate limit")
+            return
         self._browser_budget -= len(pcm)
         overflow = len(self._input) + len(pcm) - MAX_PCM_BYTES
         if overflow > 0:

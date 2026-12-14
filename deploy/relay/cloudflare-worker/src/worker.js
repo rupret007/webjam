@@ -1,3 +1,4 @@
+import { rehearsalAction } from "./rehearsal.js";
 /**
  * Tiny Cloudflare Worker: mint short-lived TURN iceServers.
  * TURN_KEY_ID and TURN_KEY_API_TOKEN stay in Worker secrets. They never
@@ -141,7 +142,7 @@ function requireHttps(request) {
   return errorResponse(403, "https");
 }
 
-async function enforceAccess(request, env, deps, nowMs, rowWrites, charge = "all", web = false) {
+async function enforceAccess(request, env, deps, nowMs, rowWrites, charge = "all", web = false, rehearsal = null) {
   if (typeof deps.enforceAccess === "function") {
     return deps.enforceAccess(request, nowMs, rowWrites, charge, web);
   }
@@ -153,14 +154,14 @@ async function enforceAccess(request, env, deps, nowMs, rowWrites, charge = "all
     }
     // One persistent web counter spans both endpoints. Keep the original
     // mailbox/TURN caps too; a browser request never escapes those budgets.
-    const denied = await enforceScope(request, env, nowMs, rowWrites, charge, "web");
+    const denied = await enforceScope(request, env, nowMs, rowWrites, charge, "web", rehearsal);
     if (denied) return denied;
   }
   return enforceScope(request, env, nowMs, rowWrites, charge,
     quotaScope(new URL(request.url).pathname));
 }
 
-async function enforceScope(request, env, nowMs, rowWrites, charge, scope) {
+async function enforceScope(request, env, nowMs, rowWrites, charge, scope, rehearsal = null) {
   const ip = clientIP(request.headers);
   if (env.MAILBOX_QUOTA && typeof env.MAILBOX_QUOTA.idFromName === "function") {
     try {
@@ -174,9 +175,14 @@ async function enforceScope(request, env, nowMs, rowWrites, charge, scope) {
             "X-WebJam-Row-Writes": String(rowWrites),
             "X-WebJam-Quota-Scope": scope,
             "X-WebJam-Quota-Charge": charge,
+            ...(rehearsal ? { "X-Rehearsal-Digest": rehearsal.digest,
+              "X-Rehearsal-Register": rehearsal.register ? "1" : "0" } : {}),
           },
         }),
       );
+      if (rehearsal && response.status === 200) {
+        rehearsal.result = response.headers.get("X-Rehearsal-Result");
+      }
       return response.status === 200 ? null : response;
     } catch {
       return errorResponse(503, "unavailable");
@@ -302,6 +308,7 @@ async function handleAllowedRequest(request, env, deps) {
   } catch {
     return errorResponse(403, "unauthorized");
   }
+  const registration = body != null && Object.hasOwn(body, "rehearsal_proof");
   if (!validSessionInviteShape(body)) {
     return errorResponse(403, "unauthorized");
   }
@@ -313,8 +320,11 @@ async function handleAllowedRequest(request, env, deps) {
     const webRateDenied = await enforceScope(request, env, nowMs, 0, "rate", "web");
     if (webRateDenied) return webRateDenied;
   }
-  const denied = await enforceAccess(request, env, deps, nowMs, 0, "daily", web);
+  const rehearsal = web ? await rehearsalAction(request, body, env, nowMs) : null;
+  if (registration && !rehearsal?.register) return errorResponse(403, "unauthorized");
+  const denied = await enforceAccess(request, env, deps, nowMs, 0, "daily", web, rehearsal);
   if (denied) return denied;
+  if (registration && rehearsal.result !== "approved") return errorResponse(409, "unavailable");
 
   const desktopKeyId = String(env.TURN_KEY_ID ?? "").trim();
   const webKeyId = String(env.WEB_TURN_KEY_ID ?? "").trim();
@@ -348,7 +358,8 @@ async function handleAllowedRequest(request, env, deps) {
     }
   }
 
-  const ttl = credentialTtlSeconds(env.TURN_CREDENTIAL_TTL_SECONDS, web);
+  const ttl = rehearsal?.result === "approved" ? 2100
+    : credentialTtlSeconds(env.TURN_CREDENTIAL_TTL_SECONDS, web);
   let generated;
   try {
     generated = await generateIceServers(
@@ -370,6 +381,10 @@ async function handleAllowedRequest(request, env, deps) {
   document.ttl = ttl;
   if (web) {
     document.client = "web";
+    // Browser RTCIceServer accepts either representation. Pion requires
+    // an array. Leave the URLs intact for both clients' strict checks.
+    document.iceServers = document.iceServers.map(server =>
+      typeof server?.urls === "string" ? { ...server, urls: [server.urls] } : server);
     // Reviewed exact allocation IPs: https://developers.cloudflare.com/realtime/turn/faq/
     document.allowed_relay_ips = ["141.101.90.1", "162.159.207.1"];
   }

@@ -29,6 +29,9 @@ type webJoinCommand struct {
 	generation  uint32
 	expires     time.Time
 	answer      []byte
+
+	roomSessionExpires time.Time
+	rehearsalProof     []byte
 }
 
 func (w *webJoinCommand) clear() {
@@ -36,6 +39,7 @@ func (w *webJoinCommand) clear() {
 	clear(w.capability[:])
 	clear(w.bridgeToken[:])
 	clear(w.answer)
+	clear(w.rehearsalProof)
 	*w = webJoinCommand{}
 }
 
@@ -54,9 +58,17 @@ func parseWebJoinCommand(line []byte, now time.Time) (Command, bool, error) {
 	if json.Unmarshal(line, &fields) != nil {
 		return Command{}, true, ErrProtocol
 	}
+	_, roomRequested := fields["room_session_expires_at_unix"]
+	_, proofRequested := fields["rehearsal_proof"]
 	expected := 4
 	if kind == commandWebJoinOpen {
 		expected = 9
+		if roomRequested {
+			if proofRequested {
+				expected++
+			}
+			expected++
+		}
 	}
 	if kind == commandWebJoinAnswer {
 		expected = 5
@@ -80,10 +92,21 @@ func parseWebJoinCommand(line []byte, now time.Time) (Command, bool, error) {
 		Generation  uint32        `json:"generation"`
 		Expires     *int64        `json:"expires_at_unix,omitempty"`
 		Answer      *strictString `json:"answer,omitempty"`
+
+		RehearsalProof     *strictString `json:"rehearsal_proof,omitempty"`
+		RoomSessionExpires *int64        `json:"room_session_expires_at_unix,omitempty"`
 	}
 	decoder := json.NewDecoder(bytes.NewReader(line))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&wire) != nil || requireEOF(decoder) != nil || wire.Version != limits.IPCVersion || wire.ID == 0 || wire.Generation == 0 {
+		return Command{}, true, ErrProtocol
+	}
+	// An extension is an explicit local host opt-in. Do not accept a
+	// case-insensitive alias through encoding/json or let a reply opt in.
+	if (wire.RehearsalProof != nil) != proofRequested || (proofRequested && !roomRequested) {
+		return Command{}, true, ErrProtocol
+	}
+	if (wire.RoomSessionExpires != nil) != roomRequested || (roomRequested && kind != commandWebJoinOpen) {
 		return Command{}, true, ErrProtocol
 	}
 	w := &webJoinCommand{generation: wire.Generation}
@@ -100,6 +123,18 @@ func parseWebJoinCommand(line []byte, now time.Time) (Command, bool, error) {
 		w.expires = time.Unix(*wire.Expires, 0)
 		if !w.expires.After(now) || w.expires.After(now.Add(limits.MaxEnrollmentLifetime)) {
 			return fail()
+		}
+		if end := wire.RoomSessionExpires; end != nil {
+			if *end <= *wire.Expires || *end > now.Add(webjoin.MaxRoomSessionLifetime).Unix() {
+				return fail()
+			}
+			w.roomSessionExpires = time.Unix(*end, 0)
+			if proofRequested {
+				w.rehearsalProof = make([]byte, 72)
+				if decodeFixed(string(*wire.RehearsalProof), w.rehearsalProof) != nil {
+					return fail()
+				}
+			}
 		}
 		w.bridgePort = *wire.BridgePort
 	case commandWebJoinAnswer, commandWebJoinClose:
@@ -212,7 +247,7 @@ func (s *runnerState) handleWebJoin(ctx context.Context, command *Command, event
 		s.webJoinUsed = true
 		openCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 		defer cancel()
-		ice, err := webjoin.FetchICE(openCtx, w.session, w.capability)
+		ice, err := webjoin.FetchRoomICE(openCtx, w.session, w.capability, w.rehearsalProof)
 		if err == webjoin.ErrICERateLimited {
 			return failure(CodeWebJoinRateLimited)
 		}
@@ -226,6 +261,7 @@ func (s *runnerState) handleWebJoin(ctx context.Context, command *Command, event
 		endpoint, err := webjoin.New(ctx, webjoin.Config{
 			Enabled: true, SessionID: w.session, Capability: w.capability,
 			Generation: w.generation, ExpiresAt: w.expires, ICE: ice, Bridge: bridge,
+			RoomSessionExpiresAt: w.roomSessionExpires,
 		})
 		if err != nil {
 			bridge.Close()

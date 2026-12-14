@@ -7,6 +7,7 @@ in the URL fragment; the mailbox receives only derived IDs and sealed chunks.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import secrets
 import ssl
@@ -30,6 +31,7 @@ MAX_ENVELOPE = 8192
 CHUNK_BYTES = 2998
 MAX_CHUNKS = 3
 INVITE_LIFETIME_SECONDS = 600
+MAX_ROOM_SESSION_SECONDS = 3600
 PREPARE_UNAVAILABLE = (
     "Web Join is unavailable. Use the approved app build, then check the host "
     "audio bridge and relay service."
@@ -53,6 +55,15 @@ def _b64(raw: bytes) -> str:
 
 def _hkdf(key: bytes, salt: bytes, info: bytes) -> bytes:
     return HKDF(algorithm=hashes.SHA256(), length=32, salt=salt, info=info).derive(key)
+
+
+def rehearsal_proof(sign, capability: bytes, session: bytes) -> bytes:
+    """Bind the room host's one-time proof to this seat's TURN token."""
+    token = _b64(_hkdf(capability, session, b"webjam/web-join/1/turn-token"))
+    digest = hashlib.sha256(f"{session.hex()}:{token}".encode("ascii")).hexdigest()
+    at = time.time_ns() // 1_000_000
+    message = f"webjam-rehearsal-v1\n{MAILBOX_ORIGIN}\n{at}\n{digest}".encode("ascii")
+    return at.to_bytes(8, "big") + sign(message)
 
 
 def mailbox_chunk_id(capability: bytes, session: bytes, kind: str, index: int) -> str:
@@ -215,8 +226,20 @@ class WebJoinHost:
     """One opt-in per instance. Stop permanently revokes its capability."""
 
     def __init__(
-        self, *, process_factory=None, bridge_factory=None, mailbox_factory=None
+        self, *, process_factory=None, bridge_factory=None, mailbox_factory=None,
+        room_session_seconds: int | None = None, rehearsal_signer=None,
     ):
+        # Only the local room owner can opt in. Neither the invitation nor
+        # the guest may request a longer enrollment or a longer ICE grant.
+        if room_session_seconds is not None and (
+            type(room_session_seconds) is not int
+            or not INVITE_LIFETIME_SECONDS < room_session_seconds <= MAX_ROOM_SESSION_SECONDS
+        ):
+            raise ValueError("Invalid room session duration.")
+        if rehearsal_signer is not None and (not callable(rehearsal_signer) or room_session_seconds != 2100):
+            raise ValueError("A rehearsal signer requires the bounded rehearsal profile.")
+        self._rehearsal_signer = rehearsal_signer
+        self._room_session_seconds = room_session_seconds
         self._process_factory = process_factory or _process_factory
         self._bridge_factory = bridge_factory
         self._mailbox_factory = mailbox_factory or WebJoinMailbox
@@ -273,7 +296,11 @@ class WebJoinHost:
             # Missing/tampered package routing must fail before an audio bridge,
             # transport, capability or upstream credential can be allocated.
             join_page = web_join_page()
-            expiry = int(time.time()) + INVITE_LIFETIME_SECONDS
+            started = int(time.time())
+            expiry = started + INVITE_LIFETIME_SECONDS
+            room_options = {}
+            if self._room_session_seconds is not None:
+                room_options["room_session_expires_at_unix"] = started + self._room_session_seconds
             stage = "audio_bridge"
             if self._bridge_factory is None:
                 from services.web_join_bridge import WebJoinBridge
@@ -310,6 +337,10 @@ class WebJoinHost:
                 raise WebJoinUnavailable("Web Join stopped.")
             capability, session = secrets.token_bytes(32), secrets.token_bytes(32)
             stage = "relay"
+            if self._rehearsal_signer is not None:
+                room_options["rehearsal_proof"] = rehearsal_proof(
+                    self._rehearsal_signer, capability, session,
+                )
             offer = process.open_web_join(
                 session_id=session,
                 capability=capability,
@@ -317,6 +348,7 @@ class WebJoinHost:
                 bridge_token=bridge.token,
                 generation=generation,
                 expires_at_unix=expiry,
+                **room_options,
             )
             # ICE credentials can shorten the sealed offer's lifetime. Publish
             # that exact binding in the fragment, never the requested deadline.

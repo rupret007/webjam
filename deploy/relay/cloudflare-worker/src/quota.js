@@ -1,3 +1,4 @@
+import { applyRehearsal } from "./rehearsal.js";
 /**
  * Shared Durable Object quota: daily counters plus per-IP rate.
  * Stored in one SQLite-backed DO so limits are not per Worker isolate.
@@ -164,6 +165,7 @@ export function emptyQuotaState() {
 
 export function compactQuotaState(state) {
   return {
+    ...(state.rehearsals ? { rehearsals: state.rehearsals } : {}),
     day: state.day,
     requests: state.requests,
     rowWrites: state.rowWrites,
@@ -699,7 +701,11 @@ export class MailboxQuota {
         charge,
         operations,
       });
+      let rehearsal = "";
       if (decision.allow) {
+        if (scope === "web") {
+          rehearsal = applyRehearsal(state, charge === "daily" ? request : { headers: new Headers() }, nowMs);
+        }
         const persisted = compactQuotaState(state);
         const encoded = JSON.stringify(persisted);
         if (encoded.length > MAX_QUOTA_VALUE_BYTES) {
@@ -724,7 +730,9 @@ export class MailboxQuota {
         }
         await this.ctx.storage.put(storageKey, persisted);
       }
-      return quotaResponse(decision.status, decision.code, nowMs);
+      const result = quotaResponse(decision.status, decision.code, nowMs);
+      if (rehearsal) result.headers.set("X-Rehearsal-Result", rehearsal);
+      return result;
     } catch {
       return quotaResponse(503, "unavailable");
     }
