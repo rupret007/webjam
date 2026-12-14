@@ -331,3 +331,12 @@ def test_sustained_double_rate_media_still_fails_closed():
         for index in range(1000):
             bridge._queue_browser_audio(pcm, now=1.0 + index * 0.01)
             bridge._input.clear()
+
+
+def test_sustained_one_and_a_half_rate_media_fails_closed():
+    bridge = WebJoinBridge(22127)
+    pcm = b"\0" * (WEB_FRAMES * 4)
+    with pytest.raises(BridgeError, match="media rate limit"):
+        for index in range(3000):
+            bridge._queue_browser_audio(pcm, now=1.0 + index * 0.02 / 1.5)
+            bridge._input.clear()

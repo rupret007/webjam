@@ -43,7 +43,7 @@ BROWSER_MAX_BYTES_PER_SECOND = PCM_BYTES_PER_SECOND * 5 // 4
 # Audio over the burst budget is dropped, not fatal: cellular and scheduler
 # stalls deliver a backlog together. Only sustained excess fails closed.
 BROWSER_EXCESS_LIMIT_BYTES = PCM_BYTES_PER_SECOND
-BROWSER_EXCESS_LEAK_PER_SECOND = PCM_BYTES_PER_SECOND // 2
+BROWSER_EXCESS_LEAK_PER_SECOND = PCM_BYTES_PER_SECOND // 5
 HELLO = b"WJWB1"
 READY = b"WJWA1"
 CLOSE = b"WJWC1"
